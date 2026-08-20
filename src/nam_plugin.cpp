@@ -38,7 +38,27 @@ namespace NAM {
 
 	Plugin::~Plugin()
 	{
+		// the worker must not be inside Process() when the model goes away
+		bufferedModel.stop();
+
 		delete currentModel;
+	}
+
+	void Plugin::activate() noexcept
+	{
+		bufferedModel.setModel(currentModel);
+		bufferedModel.reset();
+
+		if (maxBufferSize > 0)
+		{
+			bufferedModel.setBufferSize((uint32_t)maxBufferSize);
+			bufferedModel.start();
+		}
+	}
+
+	void Plugin::deactivate() noexcept
+	{
+		bufferedModel.stop();
 	}
 
 	bool Plugin::initialize(double sampleRate, const LV2_Feature* const* features) noexcept
@@ -159,6 +179,10 @@ namespace NAM {
 			case kWorkTypeFree:
 			{
 				auto msg = static_cast<const LV2FreeModelMsg*>(data);
+
+				// make sure the buffered worker is not still using this model
+				static_cast<NAM::Plugin*>(instance)->bufferedModel.waitForModelRelease(msg->model);
+
 				delete msg->model;
 
 				return LV2_WORKER_SUCCESS;
@@ -186,6 +210,7 @@ namespace NAM {
 
 		// swap current model with new one
 		nam->currentModel = msg->model;
+		nam->bufferedModel.setModel(msg->model);
 		nam->currentModelPath = msg->path;
 		assert(nam->currentModelPath.capacity() >= MAX_FILE_NAME + 1);
 
@@ -215,12 +240,26 @@ namespace NAM {
 		maxBufferSize = size;
 
 		loader.SetDefaultMaxAudioBufferSize(size);
+		bufferedModel.setBufferSize((uint32_t)size);
 	}
 
 	void Plugin::process(uint32_t n_samples) noexcept
 	{
 		lv2_atom_forge_set_buffer(&atom_forge, (uint8_t*)ports.notify, ports.notify->atom.size);
 		lv2_atom_forge_sequence_head(&atom_forge, &sequence_frame, uris.units_frame);
+
+		// Buffered mode moves model inference onto a worker thread, which costs
+		// exactly one block of latency. Decide and report it before anything
+		// below can return early.
+		const bool useBuffered = (*(ports.buffered) > 0.5f) && bufferedModel.isRunning();
+
+		if (useBuffered && !wasBuffered)
+			bufferedModel.reset();	// drop the stale block from last time it ran
+
+		wasBuffered = useBuffered;
+
+		*(ports.latency) = (useBuffered && n_samples <= (uint32_t)maxBufferSize)
+			? (float)n_samples : 0.0f;
 
 		if (*(ports.quality_scale) != loader.GetDefaultQualityScaleFactor())
 		{
@@ -276,7 +315,10 @@ namespace NAM {
 #ifdef SMART_BYPASS_ENABLED
 			int receptiveFieldSamples = currentModel->GetReceptiveFieldSize();
 
-			if (receptiveFieldSamples > -1)
+			// Smart bypass short-circuits the whole block, which would bypass
+			// the worker's one-block delay too and make our reported latency
+			// wrong. The two optimisations are mutually exclusive.
+			if (!useBuffered && receptiveFieldSamples > -1)
 			{
 				for (unsigned int i = 0; i < n_samples; i++)
 				{
@@ -340,9 +382,15 @@ namespace NAM {
 
 		float modelLoudnessAdjustmentDB = 0;
 
+		// process() returns false if the worker cannot take this block, in which
+		// case fall back to running inline rather than dropping audio
+		const bool handledByWorker =
+			useBuffered && bufferedModel.process(ports.audio_out, n_samples);
+
 		if (currentModel != nullptr)
 		{
-			currentModel->Process(ports.audio_out, ports.audio_out, n_samples);
+			if (!handledByWorker)
+				currentModel->Process(ports.audio_out, ports.audio_out, n_samples);
 
 			modelLoudnessAdjustmentDB = currentModel->GetRecommendedOutputDBAdjustment();
 		}

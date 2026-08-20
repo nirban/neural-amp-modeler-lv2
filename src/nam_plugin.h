@@ -23,6 +23,8 @@
 
 #include <NeuralAudio/NeuralModel.h>
 
+#include "BufferedModel.hpp"
+
 #define PlUGIN_URI "http://github.com/mikeoliphant/neural-amp-modeler-lv2"
 #define MODEL_URI PlUGIN_URI "#model"
 
@@ -61,6 +63,8 @@ namespace NAM {
 			float* input_level;
 			float* output_level;
 			float* quality_scale;
+			float* buffered;
+			float* latency;
 		};
 
 		Ports ports = {};
@@ -72,6 +76,7 @@ namespace NAM {
 		LV2_Worker_Schedule* schedule = nullptr;
 
 		NeuralAudio::NeuralModelLoader loader;
+		BufferedModel bufferedModel;
 		NeuralAudio::NeuralModel* currentModel = nullptr;
 		std::string currentModelPath;
 		float prevDCInput = 0;
@@ -81,6 +86,7 @@ namespace NAM {
 		~Plugin();
 
 		bool initialize(double rate, const LV2_Feature* const* features) noexcept;
+		void deactivate() noexcept;
 		void set_max_buffer_size(int size) noexcept;
 		void activate() noexcept;
 		void process(uint32_t n_samples) noexcept;
@@ -126,5 +132,6 @@ namespace NAM {
 		float bypassThresholdLinear = 0;
 		uint32_t silentSamples = 0;
 		bool smartBypassed = true;
+		bool wasBuffered = false;
 	};
 }
